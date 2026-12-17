@@ -1,0 +1,178 @@
+# NoSQL Model — FintechBank Case Study
+
+## 1. Chosen NoSQL Type: Document Store (MongoDB)
+
+## 2. Document Model
+
+**Collection: `accounts`** (one document per account, embeds recent transactions)
+
+```json
+{
+  "_id": "ACC-0001",
+  "customer": {
+    "customer_id": 1,
+    "name": "Ada Lovelace",
+    "email": "ada.lovelace@example.com",
+    "kyc_status": "VERIFIED"
+  },
+  "account_type": "CHECKING",
+  "balance": 2400.00,
+  "currency": "USD",
+  "status": "ACTIVE",
+  "opened_at": "2025-01-15T10:00:00Z",
+  "recent_transactions": [
+    { "txn_id": 203, "type": "TRANSFER_DEBIT",  "amount": 100.00, "status": "COMPLETED", "at": "2025-06-01T12:00:00Z" },
+    { "txn_id": 201, "type": "WITHDRAWAL",      "amount": 999.00, "status": "REVERSED",  "at": "2025-05-30T09:00:00Z" },
+    { "txn_id": 4,   "type": "DEPOSIT",         "amount": 1200.00,"status": "COMPLETED", "at": "2025-05-01T08:00:00Z" }
+  ]
+}
+```
+
+**Collection: `transactions`** (full immutable ledger, one doc per txn)
+
+```json
+{
+  "_id": 203,
+  "account_id": "ACC-0001",
+  "txn_type": "TRANSFER_DEBIT",
+  "amount": 100.00,
+  "txn_status": "COMPLETED",
+  "related_txn_id": null,
+  "created_at": "2025-06-01T12:00:00Z"
+}
+```
+
+**Collection: `transfers`**
+
+```json
+{
+  "_id": 52,
+  "from_account": "ACC-0001",
+  "to_account": "ACC-0003",
+  "amount": 100.00,
+  "status": "COMPLETED",
+  "debit_txn_id": 203,
+  "credit_txn_id": 204,
+  "completed_at": "2025-06-01T12:00:01Z"
+}
+```
+
+---
+
+## 3. Implementation Evidence (MongoDB Shell)
+
+```javascript
+use fintechbank;
+
+// Create collection with validator
+db.createCollection("accounts", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: ["_id", "customer", "account_type", "balance", "currency", "status"],
+      properties: {
+        balance: { bsonType: "decimal" },
+        status:  { enum: ["ACTIVE", "FROZEN", "CLOSED"] }
+      }
+    }
+  }
+});
+
+// Insert account document
+db.accounts.insertOne({
+  _id: "ACC-0001",
+  customer: { customer_id: 1, name: "Ada Lovelace", email: "ada.lovelace@example.com", kyc_status: "VERIFIED" },
+  account_type: "CHECKING",
+  balance: NumberDecimal("2400.00"),
+  currency: "USD",
+  status: "ACTIVE",
+  opened_at: new Date(),
+  recent_transactions: []
+});
+
+// Insert transaction
+db.transactions.insertOne({
+  _id: 203, account_id: "ACC-0001", txn_type: "TRANSFER_DEBIT",
+  amount: NumberDecimal("100.00"), txn_status: "COMPLETED",
+  related_txn_id: null, created_at: new Date()
+});
+
+// Push recent txn into account (embedded read model)
+db.accounts.updateOne(
+  { _id: "ACC-0001" },
+  { $push: { recent_transactions: { $each: [
+      { txn_id: 203, type: "TRANSFER_DEBIT", amount: 100.00, status: "COMPLETED", at: new Date() }
+    ], $slice: -20 } } }   // keep last 20
+);
+
+// Query 1 — customer history (fast, one doc)
+db.accounts.findOne({ _id: "ACC-0001" }, { recent_transactions: 1, balance: 1 });
+
+// Query 2 — audit balance (aggregate ledger)
+db.transactions.aggregate([
+  { $match: { account_id: "ACC-0001" } },
+  { $group: {
+      _id: "$account_id",
+      ledger_balance: {
+        $sum: { $switch: {
+          branches: [
+            { case: { $in: ["$txn_type", ["DEPOSIT","TRANSFER_CREDIT"]] }, then: "$amount" },
+            { case: { $in: ["$txn_type", ["WITHDRAWAL","TRANSFER_DEBIT"]] }, then: { $multiply: ["$amount", -1] } },
+            { case: { $eq: ["$txn_type", "REVERSAL"] }, then: "$amount" }
+          ],
+          default: 0
+        } }
+      }
+  } }
+]);
+
+// Atomic transfer using a session (multi-doc transaction, MongoDB 4.0+)
+const session = db.getMongo().startSession();
+session.startTransaction();
+try {
+  const accounts = session.getDatabase("fintechbank").accounts;
+  const txns = session.getDatabase("fintechbank").transactions;
+
+  accounts.updateOne({ _id: "ACC-0001" }, { $inc: { balance: -100 } }, { session });
+  accounts.updateOne({ _id: "ACC-0003" }, { $inc: { balance:  100 } }, { session });
+  txns.insertOne({ _id: 203, account_id: "ACC-0001", txn_type: "TRANSFER_DEBIT",  amount: 100, txn_status: "COMPLETED", created_at: new Date() }, { session });
+  txns.insertOne({ _id: 204, account_id: "ACC-0003", txn_type: "TRANSFER_CREDIT", amount: 100, txn_status: "COMPLETED", created_at: new Date() }, { session });
+
+  session.commitTransaction();
+} catch (e) {
+  session.abortTransaction();
+  throw e;
+} finally {
+  session.endSession();
+}
+
+// Indexes
+db.transactions.createIndex({ account_id: 1, created_at: -1 });
+db.transactions.createIndex({ related_txn_id: 1 }, { partialFilterExpression: { related_txn_id: { $type: "long" } } });
+db.accounts.createIndex({ "customer.email": 1 }, { unique: true });
+```
+
+---
+
+## 4. Suitability Explanation
+
+| Aspect | Why document model fits |
+|--------|--------------------------|
+| **Flexible schema** | New KYC fields, product types (wallet, crypto) added without migrations |
+| **Read speed** | Account + recent history in one doc — no joins for dashboards |
+| **Scalability** | Shard by `account_id` horizontally; ledger collection grows independently |
+| **Multi-doc ACID** | MongoDB 4.0+ sessions support atomic transfers across accounts + txns |
+| **Audit trail** | Separate `transactions` collection stays immutable; `accounts.recent_transactions` is just a cache |
+| **Partial indexes** | Mirror filtered-index strategy from SQL (only index reversals) |
+
+**Weakness vs SQL:** no enforced cross-collection FK; schema validation optional; ledger reconciliation must be done in application code, not by DB constraints.
+
+---
+
+## 5. Other NoSQL Types (Brief)
+
+- **Key-Value (Redis):** store `balance:ACC-0001`, `session:user42`. Great for caching balances, rate limits, OTP. Not for ledger.
+- **Column (Cassandra):** table `transactions (account_id, created_at, txn_id)` partitioned by `account_id` — perfect for massive write-heavy ledger at scale.
+- **Graph (Neo4j):** nodes `Account`, edges `TRANSFER` — ideal for fraud detection / money-flow tracing across accounts.
+
+**Recommendation:** Document (MongoDB) for primary store + Redis cache for balances + Graph for fraud analytics.
