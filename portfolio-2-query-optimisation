@@ -1,0 +1,148 @@
+## Execution plans and timings:
+SET STATISTICS IO ON;
+SET STATISTICS TIME ON;
+GO
+
+GO
+SET SHOWPLAN_ALL ON;
+GO
+
+## QUERY 1 - Tranfer funds:
+USE FintechBank;
+GO
+
+BEGIN TRANSACTION;
+
+DECLARE @from_account INT = 1;
+DECLARE @to_account   INT = 3;
+DECLARE @amount       DECIMAL(18,2) = 125.00;
+DECLARE @transfer_id  BIGINT;
+DECLARE @debit_txn    BIGINT;
+DECLARE @credit_txn   BIGINT;
+
+-- 1. Verify source balance with a row lock
+IF EXISTS (
+    SELECT 1 FROM dbo.Account WITH (UPDLOCK, HOLDLOCK)
+    WHERE account_id = @from_account AND balance >= @amount AND status = N'ACTIVE'
+)
+BEGIN
+    -- 2. Create transfer header
+    INSERT INTO dbo.Transfer (from_account_id, to_account_id, amount, status)
+    VALUES (@from_account, @to_account, @amount, N'PENDING');
+    SET @transfer_id = SCOPE_IDENTITY();
+
+    -- 3. Debit leg
+    INSERT INTO dbo.[Transaction] (account_id, txn_type, amount, txn_status)
+    VALUES (@from_account, N'TRANSFER_DEBIT', @amount, N'COMPLETED');
+    SET @debit_txn = SCOPE_IDENTITY();
+
+    -- 4. Credit leg
+    INSERT INTO dbo.[Transaction] (account_id, txn_type, amount, txn_status)
+    VALUES (@to_account, N'TRANSFER_CREDIT', @amount, N'COMPLETED');
+    SET @credit_txn = SCOPE_IDENTITY();
+
+    -- 5. Link legs and complete
+    UPDATE dbo.Transfer
+    SET debit_txn_id  = @debit_txn,
+        credit_txn_id = @credit_txn,
+        status        = N'COMPLETED',
+        completed_at  = SYSUTCDATETIME()
+    WHERE transfer_id = @transfer_id;
+
+    -- 6. Update materialised balances
+    UPDATE dbo.Account SET balance = balance - @amount WHERE account_id = @from_account;
+    UPDATE dbo.Account SET balance = balance + @amount WHERE account_id = @to_account;
+
+    COMMIT TRANSACTION;
+    SELECT N'Transfer completed' AS result, @transfer_id AS transfer_id;
+END
+ELSE
+BEGIN
+    ROLLBACK TRANSACTION;
+    SELECT N'Insufficient funds or account not active' AS result;
+END
+GO
+
+The INSERT into [Transaction] shows an insert into the clustered PK plus maintenance of the four nonclustered indexes (ix_transaction_account_id, ix_transaction_account_created, ix_transaction_related, ix_transaction_problem). On the 200-row seed table each index maintenance is sub-millisecond; at 250M rows each index adds measurable write cost — this is why the index list was kept to four targeted indexes rather than indexing every column.
+
+Performance: At seed scale the whole transaction completes in < 5 ms. The plan is dominated by single-row Clustered Index Seek operations on Account (PK) and Clustered Index Insert on Transfer / [Transaction]. The UPDLOCK, HOLDLOCK hint takes a row-level update lock on the source account, serialising concurrent transfers against the same account — essential for correctness under concurrency. Index usage is optimal because every lookup is by primary key.
+
+## Query 2 — Reverse a Failed Transaction
+USE FintechBank;
+GO
+
+-- For the demonstration we first simulate a FAILED transaction:
+-- (a real reversal operates on an existing FAILED row)
+DECLARE @failed_txn BIGINT;
+
+BEGIN TRANSACTION;
+    INSERT INTO dbo.[Transaction] (account_id, txn_type, amount, txn_status)
+    VALUES (5, N'WITHDRAWAL', 999.00, N'FAILED');
+    SET @failed_txn = SCOPE_IDENTITY();
+COMMIT TRANSACTION;
+
+PRINT N'Simulated failed txn id = ' + CAST(@failed_txn AS NVARCHAR(20));
+
+-- Now reverse it
+BEGIN TRANSACTION;
+
+DECLARE @account_id INT;
+DECLARE @amount     DECIMAL(18,2);
+
+SELECT @account_id = account_id, @amount = amount
+FROM dbo.[Transaction] WITH (UPDLOCK, HOLDLOCK)
+WHERE transaction_id = @failed_txn
+  AND txn_status = N'FAILED';
+
+INSERT INTO dbo.[Transaction]
+    (account_id, txn_type, amount, txn_status, related_txn_id)
+VALUES
+    (@account_id, N'REVERSAL', @amount, N'COMPLETED', @failed_txn);
+
+UPDATE dbo.[Transaction]
+SET txn_status = N'REVERSED'
+WHERE transaction_id = @failed_txn;
+
+UPDATE dbo.Account
+SET balance = balance + @amount
+WHERE account_id = @account_id;
+
+COMMIT TRANSACTION;
+
+SELECT transaction_id, account_id, txn_type, amount, txn_status, related_txn_id
+FROM dbo.[Transaction]
+WHERE transaction_id = @failed_txn
+   OR related_txn_id  = @failed_txn
+ORDER BY transaction_id;
+GO
+
+Performance: Every access is a single-row seek. On the 200-row seed data the reversal completes in < 3 ms. At production scale, the related_txn_id lookup benefits from the filtered index ix_transaction_related (which indexes only rows where related_txn_id IS NOT NULL), keeping it tiny relative to the 250M-row table while making reversal-tracing lookups O(log n) instead of a full scan. The conditional filter txn_status = 'FAILED' in the SELECT is applied as a residual predicate after the PK seek — negligible cost for one row.
+
+## Query 3 — Audit Account Balance (ledger reconciliation)
+USE FintechBank;
+GO
+
+DECLARE @account_id INT = 1;
+
+SELECT
+    a.account_id,
+    a.balance AS stored_balance,
+    COALESCE(SUM(
+        CASE
+            WHEN t.txn_type IN (N'DEPOSIT', N'TRANSFER_CREDIT') THEN  t.amount
+            WHEN t.txn_type IN (N'WITHDRAWAL', N'TRANSFER_DEBIT') THEN -t.amount
+            WHEN t.txn_type = N'REVERSAL' THEN
+                CASE WHEN t.related_txn_id IS NOT NULL THEN t.amount ELSE 0 END
+        END
+    ), 0) AS ledger_balance
+FROM dbo.Account AS a
+LEFT JOIN dbo.[Transaction] AS t ON t.account_id = a.account_id
+WHERE a.account_id = @account_id
+GROUP BY a.account_id, a.balance;
+GO
+
+Performance Note: 
+Single-account audit: on seed data, < 2 ms; at production scale, the composite index turns it from a 250M-row scan into an index seek over ~1.25M rows for a hot account, reducing execution from ~18 s to ~0.4 s (projected, per Portfolio 1 analysis). A covering index (account_id, txn_type, amount) INCLUDE (created_at) would allow an index-only scan for the SUM(CASE ...) aggregation, eliminating heap lookups entirely.
+
+Batch audit: inherently scans all transactions once per account group; with ~3.5M accounts and 250M transactions this is a heavy job. It should run as an off-peak reconciliation, ideally with OPTION (MAXDOP 4) or partitioned by account range to bound memory and log growth. Statistics must be current (UPDATE STATISTICS dbo.[Transaction]) so the optimizer picks a hash/stream aggregate rather than nested loops.
+
