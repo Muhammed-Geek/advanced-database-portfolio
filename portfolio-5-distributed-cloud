@@ -1,0 +1,104 @@
+## 1. Deployment: Azure SQL Database Hyperscale
+
+- Up to **100 TB**, scales compute in < 1 min, **99.995% SLA**
+- Full T-SQL — same schema from Portfolios 1–3 runs unchanged
+- Backup/restore near-instant (snapshot-based)
+
+## 2. Replication
+
+**HA (same region):** Synchronous built-in replicas across availability zones → **RPO = 0** for zone failure.
+
+**DR (cross-region):** Async active geo-replication → readable secondary, **RPO > 0**.
+
+**Failover group:** listener endpoint `fg-fintechbank.database.windows.net` — apps don't change connection strings. Policy = **Manual** (recommended; avoids forced data loss).
+
+```sql
+-- Verify replication
+SELECT database_name, partner_server, replication_state_desc
+FROM sys.geo_replication_links;
+-- Expected: FintechBank | sql-fintechbank-secondary | CATCH_UP
+```
+
+```bash
+# Create failover group
+az sql failover-group create --name fg-fintechbank \
+  --server sql-fintechbank --partner-server sql-fintechbank-secondary \
+  --databases FintechBank --failover-policy Manual
+```
+
+---
+
+## 3. Sharding
+
+**Not needed initially** — Hyperscale handles 100 TB. Shard only if write throughput hits the ~100 MB/s log ceiling.
+
+**If sharded:**
+- **Key:** `account_id` (range shard map) — keeps related accounts together
+- **Tool:** Azure SQL Elastic Pools + shard map manager
+- **Constraint:** no cross-shard FK, no cross-shard ACID joins
+- **Cross-shard transfer:** saga pattern — debit → credit → `REVERSAL` on failure (already in schema)
+
+---
+
+## 4. Availability
+
+| Item | Value |
+|---|---|
+| Hyperscale zone-redundant SLA | 99.995% (~26 min/yr) |
+| Zone redundancy | Sync replicas in Zones A/B/C |
+| PITR | 7–35 days |
+| Long-term retention | up to 10 years |
+
+---
+
+## 5. Consistency
+
+| Read type | Level | Why |
+|---|---|---|
+| Balance after transfer | **Session** (read-your-writes) | Customer sees own update |
+| Cross-shard transfer | **Saga** (eventual + compensation) | No cross-shard ACID |
+| Daily reconciliation | **Eventual** | Lag acceptable for reports |
+| Audit on primary | **Strong** | Accurate ledger check |
+
+---
+
+## 6. Architecture
+
+```
+PRIMARY REGION (East US)
+  Azure SQL Hyperscale
+  [Primary Zone A] ─sync─ [Replica Zone B] ─sync─ [Replica Zone C]
+  RPO = 0 (zone failure)
+        │
+        │ async geo-replication
+        ▼
+SECONDARY REGION (West US)
+  Readable Secondary (DR + reporting)
+  RPO > 0 (region failure)
+
+Failover Group: fg-fintechbank (Manual policy)
+```
+
+## 7. Impact on FintechBank Schema
+
+| Element | Impact |
+|---|---|
+| `Account.balance` | Primary sync; DR replica lags |
+| `Transfer` + 2 `[Transaction]` legs | Single-shard: ACID. Cross-shard: saga + `REVERSAL` |
+| Audit query (Q3) | Primary for accuracy; secondary for offload |
+| Batch reconciliation | Run on secondary (eventual OK) |
+| Indexes | Replicated automatically to HA replicas |
+
+
+## 8. Key Decisions
+
+| Decision | Choice |
+|---|---|
+| Deployment | Azure SQL Hyperscale |
+| HA | Sync, zone-redundant |
+| DR | Async geo-replication |
+| Failover | Manual (customer-managed) |
+| Sharding | Deferred until write ceiling |
+| Shard key (if needed) | `account_id` range |
+| Customer reads | Session consistency |
+| Reporting reads | Eventual consistency |
