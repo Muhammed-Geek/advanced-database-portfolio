@@ -1,0 +1,107 @@
+## 1. COMMIT — Successful Transfer
+
+USE FintechBank;
+GO
+
+-- Check balances before
+SELECT account_id, balance FROM dbo.Account WHERE account_id IN (1, 3);
+
+BEGIN TRANSACTION;
+
+DECLARE @from INT = 1, @to INT = 3;
+DECLARE @amt DECIMAL(18,2) = 100.00;
+DECLARE @tid BIGINT, @dt BIGINT, @ct BIGINT;
+
+INSERT INTO dbo.Transfer (from_account_id, to_account_id, amount, status)
+VALUES (@from, @to, @amt, N'PENDING');
+SET @tid = SCOPE_IDENTITY();
+
+INSERT INTO dbo.[Transaction] (account_id, txn_type, amount, txn_status)
+VALUES (@from, N'TRANSFER_DEBIT', @amt, N'COMPLETED');
+SET @dt = SCOPE_IDENTITY();
+
+INSERT INTO dbo.[Transaction] (account_id, txn_type, amount, txn_status)
+VALUES (@to, N'TRANSFER_CREDIT', @amt, N'COMPLETED');
+SET @ct = SCOPE_IDENTITY();
+
+UPDATE dbo.Transfer
+SET debit_txn_id = @dt, credit_txn_id = @ct,
+    status = N'COMPLETED', completed_at = SYSUTCDATETIME()
+WHERE transfer_id = @tid;
+
+UPDATE dbo.Account SET balance = balance - @amt WHERE account_id = @from;
+UPDATE dbo.Account SET balance = balance + @amt WHERE account_id = @to;
+
+COMMIT TRANSACTION;
+
+-- Check balances after
+SELECT account_id, balance FROM dbo.Account WHERE account_id IN (1, 3);
+SELECT * FROM dbo.Transfer WHERE transfer_id = @tid;
+GO
+
+## 2. ROLLBACK — Insufficient Funds
+
+USE FintechBank;
+GO
+
+SELECT account_id, balance FROM dbo.Account WHERE account_id = 1;
+
+BEGIN TRANSACTION;
+
+DECLARE @from INT = 1, @to INT = 3;
+DECLARE @amt DECIMAL(18,2) = 999999.00;
+
+IF (SELECT balance FROM dbo.Account WHERE account_id = @from) >= @amt
+BEGIN
+    UPDATE dbo.Account SET balance = balance - @amt WHERE account_id = @from;
+    UPDATE dbo.Account SET balance = balance + @amt WHERE account_id = @to;
+    COMMIT TRANSACTION;
+    SELECT N'Committed' AS result;
+END
+ELSE
+BEGIN
+    ROLLBACK TRANSACTION;
+    SELECT N'Rolled back - insufficient funds' AS result;
+END
+
+SELECT account_id, balance FROM dbo.Account WHERE account_id = 1;
+GO
+
+## 3. ROLLBACK — Mid-Transaction Failure (simulated)
+
+USE FintechBank;
+GO
+
+BEGIN TRANSACTION;
+BEGIN TRY
+
+    INSERT INTO dbo.[Transaction] (account_id, txn_type, amount, txn_status)
+    VALUES (1, N'DEPOSIT', 500.00, N'COMPLETED');
+
+    -- Force an error: negative amount violates chk_txn_amount_positive
+    INSERT INTO dbo.[Transaction] (account_id, txn_type, amount, txn_status)
+    VALUES (1, N'DEPOSIT', -50.00, N'COMPLETED');
+
+    COMMIT TRANSACTION;
+    SELECT N'Committed' AS result;
+
+END TRY
+BEGIN CATCH
+    ROLLBACK TRANSACTION;
+    SELECT N'Rolled back: ' + ERROR_MESSAGE() AS result;
+END CATCH
+GO
+
+-- Verify first insert was rolled back too
+SELECT COUNT(*) AS deposit_count
+FROM dbo.[Transaction]
+WHERE account_id = 1 AND txn_type = N'DEPOSIT' AND amount = 500.00;
+GO
+
+## SNAPSHOT — readers not blocked by writers
+Enable snapshot on database (once):
+
+ALTER DATABASE FintechBank SET ALLOW_SNAPSHOT_ISOLATION ON;
+
+
+
