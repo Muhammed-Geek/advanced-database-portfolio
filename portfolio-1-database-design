@@ -1,0 +1,315 @@
+## Case Study: Bank / Fintech Platform
+
+### 1. Description
+
+This case study focuses on designing a relational database for a Bank / Fintech Platform that manages core banking operations, including:
+
+- Customers: Individuals and entities holding accounts.
+- Accounts: Savings, checking, and wallet accounts.
+- Transfers: Movement of funds between accounts.
+- Deposits and Withdrawals: Funds added to or removed from accounts.
+- Transaction Logs: Immutable records of all financial activities.
+
+# Key Operational Requirements:
+
+1. Fund Transfers: Ensure atomicity, so both debit and credit operations succeed or fail together.
+2. Transaction Reversal: Use compensating entries to restore balances without deleting transaction history.
+3. Balance Auditing: Reconstruct account balances from the transaction log.
+
+The database enforces ACID properties, referential integrity, and auditability, ensuring transaction records are never deleted or overwritten. All corrections must be made through new compensating entries.
+
+### 2. Entity-Relationship (ER) Diagram
+┌─────────────────┐         ┌─────────────────┐         ┌─────────────────┐
+│   CUSTOMER      │         │    ACCOUNT      │         │  TRANSACTION    │
+├─────────────────┤         ├─────────────────┤         ├─────────────────┤
+│ PK customer_id  │1──────<│ PK account_id   │1──────<│ PK transaction_id│
+│    first_name   │         │ FK customer_id  │         │ FK account_id   │
+│    last_name    │         │    account_type │         │    txn_type     │
+│    email        │         │    balance      │         │    amount       │
+│    phone        │         │    currency     │         │    txn_status   │
+│    kyc_status   │         │    status       │         │    created_at   │
+│    created_at   │         │    opened_at    │         │ FK related_txn_id│
+└─────────────────┘         └─────────────────┘         └─────────────────┘
+                                     │                           │
+                                     │                           │
+                                     │         ┌─────────────────┴──────────┐
+                                     │         │   TRANSFER (subtype)       │
+                                     │         ├────────────────────────────┤
+                                     │         │ PK transfer_id             │
+                                     │         │ FK from_account_id         │
+                                     │         │ FK to_account_id           │
+                                     │         │    amount                  │
+                                     │         │    status                  │
+                                     │         │    initiated_at            │
+                                     │         │    completed_at            │
+                                     │         └────────────────────────────┘
+                                     │
+                                     │         ┌────────────────────────────┐
+                                     │         │   DEPOSIT (subtype)        │
+                                     │         ├────────────────────────────┤
+                                     │         │ PK deposit_id              │
+                                     │         │ FK account_id              │
+                                     │         │    amount                  │
+                                     │         │    source                  │
+                                     │         │    deposited_at            │
+                                     │         └────────────────────────────┘
+                                     │
+                                     │         ┌────────────────────────────┐
+                                     │         │   WITHDRAWAL (subtype)     │
+                                     │         ├────────────────────────────┤
+                                     │         │ PK withdrawal_id           │
+                                     │         │ FK account_id              │
+                                     │         │    amount                  │
+                                     │         │    method                  │
+                                     │         │    withdrawn_at            │
+                                     │         └────────────────────────────┘
+
+### 3. Relational Schema
+Below is the relational schema with primary keys (PK), foreign keys (FK), and constraints:
+-- =============================================================
+-- Bank / Fintech Platform — Schema Creation Script
+-- =============================================================
+
+-- -------------------------------------------------------------
+-- 0. Create database
+-- -------------------------------------------------------------
+IF DB_ID(N'FintechBank') IS NOT NULL
+BEGIN
+    ALTER DATABASE FintechBank SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE FintechBank;
+END
+GO
+
+CREATE DATABASE FintechBank;
+GO
+
+USE FintechBank;
+GO
+
+-- =============================================================
+-- 1. CUSTOMER
+-- =============================================================
+CREATE TABLE dbo.Customer (
+    customer_id   INT            IDENTITY(1,1) NOT NULL,
+    first_name    NVARCHAR(50)   NOT NULL,
+    last_name     NVARCHAR(50)   NOT NULL,
+    email         NVARCHAR(100)  NOT NULL,
+    phone         NVARCHAR(20)   NULL,
+    kyc_status    NVARCHAR(10)   NOT NULL
+                  CONSTRAINT df_customer_kyc DEFAULT (N'PENDING'),
+    created_at    DATETIME2(0)   NOT NULL
+                  CONSTRAINT df_customer_created DEFAULT (SYSUTCDATETIME()),
+
+    CONSTRAINT pk_customer PRIMARY KEY CLUSTERED (customer_id),
+    CONSTRAINT uq_customer_email UNIQUE (email),
+    CONSTRAINT chk_customer_kyc
+        CHECK (kyc_status IN (N'PENDING', N'VERIFIED', N'REJECTED'))
+);
+GO
+
+-- =============================================================
+-- 2. ACCOUNT
+-- =============================================================
+CREATE TABLE dbo.Account (
+    account_id    INT            IDENTITY(1,1) NOT NULL,
+    customer_id   INT            NOT NULL,
+    account_type  NVARCHAR(10)   NOT NULL,
+    balance       DECIMAL(18,2)  NOT NULL
+                  CONSTRAINT df_account_balance DEFAULT (0.00),
+    currency      CHAR(3)        NOT NULL
+                  CONSTRAINT df_account_currency DEFAULT ('USD'),
+    status        NVARCHAR(10)   NOT NULL
+                  CONSTRAINT df_account_status DEFAULT (N'ACTIVE'),
+    opened_at     DATETIME2(0)   NOT NULL
+                  CONSTRAINT df_account_opened DEFAULT (SYSUTCDATETIME()),
+
+    CONSTRAINT pk_account PRIMARY KEY CLUSTERED (account_id),
+    CONSTRAINT fk_account_customer
+        FOREIGN KEY (customer_id) REFERENCES dbo.Customer(customer_id)
+        ON DELETE NO ACTION ON UPDATE CASCADE,
+    CONSTRAINT chk_account_type
+        CHECK (account_type IN (N'SAVINGS', N'CHECKING', N'WALLET')),
+    CONSTRAINT chk_account_status
+        CHECK (status IN (N'ACTIVE', N'FROZEN', N'CLOSED')),
+    CONSTRAINT chk_account_balance_non_negative
+        CHECK (balance >= 0.00)
+);
+GO
+
+CREATE INDEX ix_account_customer
+    ON dbo.Account (customer_id);
+GO
+
+-- =============================================================
+-- 3. [Transaction]  (immutable ledger — TRANSACTION is a reserved word in T-SQL)
+-- =============================================================
+CREATE TABLE dbo.[Transaction] (
+    transaction_id  BIGINT         IDENTITY(1,1) NOT NULL,
+    account_id      INT            NOT NULL,
+    txn_type        NVARCHAR(20)   NOT NULL,
+    amount          DECIMAL(18,2)  NOT NULL,
+    txn_status      NVARCHAR(10)   NOT NULL
+                    CONSTRAINT df_txn_status DEFAULT (N'PENDING'),
+    related_txn_id  BIGINT         NULL,
+    created_at      DATETIME2(0)   NOT NULL
+                    CONSTRAINT df_txn_created DEFAULT (SYSUTCDATETIME()),
+
+    CONSTRAINT pk_transaction PRIMARY KEY CLUSTERED (transaction_id),
+    CONSTRAINT fk_transaction_account
+        FOREIGN KEY (account_id) REFERENCES dbo.Account(account_id)
+        ON DELETE NO ACTION ON UPDATE CASCADE,
+    CONSTRAINT fk_transaction_related
+    FOREIGN KEY (related_txn_id) REFERENCES dbo.[Transaction](transaction_id)
+    ON DELETE NO ACTION ON UPDATE NO ACTION,
+    CONSTRAINT chk_txn_type
+        CHECK (txn_type IN (N'DEPOSIT', N'WITHDRAWAL', N'TRANSFER_DEBIT',
+                            N'TRANSFER_CREDIT', N'REVERSAL')),
+    CONSTRAINT chk_txn_status
+        CHECK (txn_status IN (N'PENDING', N'COMPLETED', N'FAILED', N'REVERSED')),
+    CONSTRAINT chk_txn_amount_positive
+        CHECK (amount > 0.00)
+);
+GO
+
+-- Nonclustered indexes (Portfolio 2 optimisation strategy)
+
+-- FK / account-scoped access
+CREATE INDEX ix_transaction_account_id
+    ON dbo.[Transaction] (account_id);
+GO
+
+-- Composite index for audit + customer history with ORDER BY created_at DESC
+CREATE INDEX ix_transaction_account_created
+    ON dbo.[Transaction] (account_id ASC, created_at DESC);
+GO
+
+-- Filtered index: reversals only (partial-index equivalent in SQL Server)
+CREATE INDEX ix_transaction_related
+    ON dbo.[Transaction] (related_txn_id)
+    WHERE related_txn_id IS NOT NULL;
+GO
+
+-- Filtered index: failed / reversed rows only
+CREATE INDEX ix_transaction_problem
+    ON dbo.[Transaction] (account_id, transaction_id)
+    WHERE txn_status IN (N'FAILED', N'REVERSED');
+GO
+
+-- =============================================================
+-- 4. TRANSFER
+-- =============================================================
+CREATE TABLE dbo.Transfer (
+    transfer_id      BIGINT         IDENTITY(1,1) NOT NULL,
+    from_account_id  INT            NOT NULL,
+    to_account_id    INT            NOT NULL,
+    amount           DECIMAL(18,2)  NOT NULL,
+    status           NVARCHAR(10)   NOT NULL
+                     CONSTRAINT df_transfer_status DEFAULT (N'PENDING'),
+    debit_txn_id     BIGINT         NULL,
+    credit_txn_id    BIGINT         NULL,
+    initiated_at     DATETIME2(0)   NOT NULL
+                     CONSTRAINT df_transfer_initiated DEFAULT (SYSUTCDATETIME()),
+    completed_at     DATETIME2(0)   NULL,
+
+    CONSTRAINT pk_transfer PRIMARY KEY CLUSTERED (transfer_id),
+CONSTRAINT fk_transfer_from
+    FOREIGN KEY (from_account_id) REFERENCES dbo.Account(account_id)
+    ON DELETE NO ACTION ON UPDATE NO ACTION,
+CONSTRAINT fk_transfer_to
+    FOREIGN KEY (to_account_id) REFERENCES dbo.Account(account_id)
+    ON DELETE NO ACTION ON UPDATE NO ACTION,
+    CONSTRAINT fk_transfer_debit_txn
+        FOREIGN KEY (debit_txn_id) REFERENCES dbo.[Transaction](transaction_id)
+        ON DELETE NO ACTION ON UPDATE NO ACTION,
+    CONSTRAINT fk_transfer_credit_txn
+        FOREIGN KEY (credit_txn_id) REFERENCES dbo.[Transaction](transaction_id)
+        ON DELETE NO ACTION ON UPDATE NO ACTION,
+    CONSTRAINT chk_transfer_amount_positive
+        CHECK (amount > 0.00),
+    CONSTRAINT chk_transfer_status
+        CHECK (status IN (N'PENDING', N'COMPLETED', N'FAILED', N'REVERSED')),
+    CONSTRAINT chk_transfer_accounts_differ
+        CHECK (from_account_id <> to_account_id)
+);
+GO
+
+CREATE INDEX ix_transfer_from ON dbo.Transfer (from_account_id);
+CREATE INDEX ix_transfer_to   ON dbo.Transfer (to_account_id);
+GO
+
+-- =============================================================
+-- 5. DEPOSIT
+-- =============================================================
+CREATE TABLE dbo.Deposit (
+    deposit_id    BIGINT         IDENTITY(1,1) NOT NULL,
+    account_id    INT            NOT NULL,
+    amount        DECIMAL(18,2)  NOT NULL,
+    source        NVARCHAR(100)  NOT NULL,
+    txn_id        BIGINT         NOT NULL,
+    deposited_at  DATETIME2(0)   NOT NULL
+                  CONSTRAINT df_deposit_at DEFAULT (SYSUTCDATETIME()),
+
+    CONSTRAINT pk_deposit PRIMARY KEY CLUSTERED (deposit_id),
+    CONSTRAINT fk_deposit_account
+        FOREIGN KEY (account_id) REFERENCES dbo.Account(account_id)
+        ON DELETE NO ACTION ON UPDATE NO ACTION,
+    CONSTRAINT fk_deposit_txn
+        FOREIGN KEY (txn_id) REFERENCES dbo.[Transaction](transaction_id)
+        ON DELETE NO ACTION ON UPDATE NO ACTION,
+    CONSTRAINT uq_deposit_txn UNIQUE (txn_id),
+    CONSTRAINT chk_deposit_amount_positive
+        CHECK (amount > 0.00)
+);
+GO
+
+CREATE INDEX ix_deposit_account ON dbo.Deposit (account_id);
+GO
+
+-- =============================================================
+-- 6. WITHDRAWAL
+-- =============================================================
+CREATE TABLE dbo.Withdrawal (
+    withdrawal_id  BIGINT         IDENTITY(1,1) NOT NULL,
+    account_id     INT            NOT NULL,
+    amount         DECIMAL(18,2)  NOT NULL,
+    method         NVARCHAR(50)   NOT NULL,
+    txn_id         BIGINT         NOT NULL,
+    withdrawn_at   DATETIME2(0)   NOT NULL
+                   CONSTRAINT df_withdrawal_at DEFAULT (SYSUTCDATETIME()),
+
+    CONSTRAINT pk_withdrawal PRIMARY KEY CLUSTERED (withdrawal_id),
+    CONSTRAINT fk_withdrawal_account
+        FOREIGN KEY (account_id) REFERENCES dbo.Account(account_id)
+        ON DELETE NO ACTION ON UPDATE NO ACTION,
+    CONSTRAINT fk_withdrawal_txn
+        FOREIGN KEY (txn_id) REFERENCES dbo.[Transaction](transaction_id)
+        ON DELETE NO ACTION ON UPDATE NO ACTION,
+    CONSTRAINT uq_withdrawal_txn UNIQUE (txn_id),
+    CONSTRAINT chk_withdrawal_amount_positive
+        CHECK (amount > 0.00)
+);
+GO
+
+CREATE INDEX ix_withdrawal_account ON dbo.Withdrawal (account_id);
+GO
+
+4. Normalisation Explanation
+1\. The database schema is normalised to Third Normal Form (3NF) and largely satisfies Boyce-Codd Normal Form (BCNF).
+
+2\. 1NF: All attributes are atomic, with no repeating groups or multi-valued fields. Multiple customer accounts and transfer legs are stored as separate records.
+
+3\. 2NF: Every table uses a single-column primary key, ensuring all non-key attributes depend on the entire primary key.
+
+4\. 3NF: Customer details are stored separately from accounts to eliminate transitive dependencies and data duplication.
+
+5\. Transaction details are centralised in the TRANSACTION table, while TRANSFER, DEPOSIT, and WITHDRAWAL reference it through foreign keys.
+
+6\. Account balances are maintained as a controlled denormalised cache for faster access but can be reconstructed from the immutable transaction ledger.
+
+7\. Customer information is not duplicated in transaction records, reducing redundancy and update anomalies.
+
+8\. BCNF: Every determinant is a candidate key or superkey, including the unique customer email, ensuring stronger data integrity.
+
+9\. Fund transfers and reversals are handled through atomic database transactions and compensating entries without deleting historical records.
+
+10\. Balance auditing uses transaction logs to reconstruct account balances and reconcile them against stored account balances, ensuring accuracy and auditability.
